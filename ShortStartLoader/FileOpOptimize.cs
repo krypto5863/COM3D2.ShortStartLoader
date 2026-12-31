@@ -1,90 +1,98 @@
-﻿using BepInEx;
-using HarmonyLib;
 using System;
-using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using BepInEx;
+using HarmonyLib;
 
 namespace ShortStartLoader
 {
-	public class FileOpOptimize
+	public static class FileOpOptimize
 	{
 		public static readonly string Com3d2Path = Paths.GameRootPath;
-		public static readonly string ModPath = Com3d2Path + "\\Mod";
-		private static IEnumerable<string> _filePathInfoList;
+		public static readonly string ModPath = Path.Combine(Com3d2Path, "Mod");
+		private static readonly object Gate = new object();
+		private static WeakReference owner;
+		private static ModIndex index;
 
-		// the credit for the whole thing goes to はてな (twitter @hatena_37 )
-		//I further rewrote this and made it more simple for BepInEx.
-
-		//Speeds up fetching of .menu files from arcs by using a smarter heuristic. Only applies to menu files as they're the common file.
-
-		//Release handlers as it seems they remain open in the normal implementation causing a slow down.
-
-		//The original function has been deemed pretty much useless with the function of the above.
-		[HarmonyPatch(typeof(FileSystemArchive), nameof(AFileSystemBase.GetFileListAtExtension))]
-		[HarmonyPrefix]
-		public static bool FileSystemArchiveGetFileListAtExtension(ref string[] __result, ref string __0)
+		internal static void Publish(FileSystemWindows fileSystem, ModIndex result)
 		{
-			GameUty.FileSystem.GetList("", AFileSystemBase.ListType.TopFolder);
-
-			__result = null;
-			if (__0 == ".menu")
+			lock (Gate)
 			{
-				__result = GameUty.FileSystem
-					.GetList("menu", AFileSystemBase.ListType.AllFile)
-					.Concat(
-						Array.FindAll(GameUty.FileSystem.GetList("parts", AFileSystemBase.ListType.AllFile), i => i.EndsWith(".menu", StringComparison.OrdinalIgnoreCase))
-					)
-					.ToArray();
+				owner = new WeakReference(fileSystem);
+				index = result;
 			}
-			return __result == null;
 		}
 
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddFolder))]
-		[HarmonyPostfix]
-		public static void FileSystemWindowsAddFolderPost(ref FileSystemWindows __instance) //inject at start; pass invoke
+		[HarmonyPrefix, HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddFolder))]
+		private static void StartFolder(string __0, out Stopwatch __state)
 		{
+			__state = string.Equals(__0, "Mod", StringComparison.OrdinalIgnoreCase) ? Stopwatch.StartNew() : null;
+		}
+
+		[HarmonyPostfix, HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddFolder))]
+		private static void FolderAdded(FileSystemWindows __instance, bool __result, Stopwatch __state)
+		{
+			if (__result) Invalidate(__instance, __state != null);
+			if (__state == null) return;
+			ShortStartLoader.PluginLogger.LogInfo($"Mod AddFolder: {__state.ElapsedMilliseconds} ms, success: {__result}");
+			if (!__result || ShortStartLoader.UseNativeIndex) return;
 			__instance.AddAutoPathForAllFolder(true);
-			while (!__instance.IsFinishedAddAutoPathJob(true))
-			{
-			}
+			while (!__instance.IsFinishedAddAutoPathJob(true)) Thread.Sleep(1);
 			__instance.ReleaseAddAutoPathJob();
+			ShortStartLoader.PluginLogger.LogInfo($"Mod with legacy auto paths: {__state.ElapsedMilliseconds} ms");
 		}
 
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddAutoPath))]
-		[HarmonyPrefix]
-		public static bool FileSystemWindowsAddAutoPath(ref bool __result) // inject at start; modify return
-		{
-			__result = true;
-			return false;
-		}
+		[HarmonyPostfix, HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.SetBaseDirectory))]
+		private static void BaseChanged(FileSystemWindows __instance) => Invalidate(__instance);
 
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(AFileSystemBase.GetFileListAtExtension))]
-		[HarmonyPrefix]
-		public static bool FileSystemWindowsGetFileListAtExtension(ref string[] __result, ref string __0) // inject at start; pass parameters; modify return
+		[HarmonyPostfix, HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddAutoPath))]
+		private static void PathAdded(FileSystemWindows __instance) => Invalidate(__instance);
+
+		[HarmonyPostfix, HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddAutoPathForAllFolder))]
+		private static void PathsAdded(FileSystemWindows __instance) => Invalidate(__instance);
+
+		private static void Invalidate(FileSystemWindows fileSystem, bool modRemounted = false)
 		{
-			if (_filePathInfoList == null)
+			lock (Gate)
 			{
-				_filePathInfoList = Directory.GetFiles(ModPath, "*", SearchOption.AllDirectories)
-					.Select(x => Path.GetFileName(x).ToLower());
+				if (!ReferenceEquals(owner?.Target, fileSystem)) return;
+				index = null;
+				// A disk scan of Mod cannot represent additional mount points. In legacy
+				// mode keep using game queries for this instance after such a change.
+				if (ShortStartLoader.UseNativeIndex || modRemounted) owner = null;
 			}
-
-			var loc0 = __0;
-
-			__result = _filePathInfoList
-				.Where(x => x.EndsWith(loc0, StringComparison.OrdinalIgnoreCase))
-				.ToArray();
-
-			return false;
 		}
 
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddFolder))]
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddAutoPath))]
-		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.AddAutoPathForAllFolder))]
+		[HarmonyPatch(typeof(FileSystemWindows), nameof(FileSystemWindows.GetFileListAtExtension))]
 		[HarmonyPrefix]
-		public static void ResetCache()
+		private static bool WindowsFiles(FileSystemWindows __instance, string __0, ref string[] __result)
 		{
-			_filePathInfoList = null;
+			if (!ReferenceEquals(__instance, GameUty.FileSystemMod) || !ModIndex.Supports(__0)) return true;
+			lock (Gate)
+			{
+				if (!ReferenceEquals(__instance, GameUty.FileSystemMod)) return true;
+				if (!ReferenceEquals(owner?.Target, __instance))
+					Publish(__instance, ModIndex.TryBuild(__instance, ModPath, ShortStartLoader.UseNativeIndex));
+				// A failed build stays on game queries until the filesystem changes.
+				if (index == null) return true;
+				var timer = Stopwatch.StartNew();
+				__result = index.Files(__0);
+				if (__0 == ".menu") ShortStartLoader.PluginLogger.LogInfo($"Mod .menu: {__result.Length} files in {timer.ElapsedMilliseconds} ms");
+				return false;
+			}
+		}
+
+		[HarmonyPatch(typeof(FileSystemArchive), nameof(FileSystemArchive.GetFileListAtExtension))]
+		[HarmonyPrefix]
+		private static bool ArchiveFiles(FileSystemArchive __instance, string __0, ref string[] __result)
+		{
+			if (__0 != ".menu" || !ReferenceEquals(__instance, GameUty.FileSystem)) return true;
+			__result = __instance.GetList("menu", AFileSystemBase.ListType.AllFile)
+				.Concat(__instance.GetList("parts", AFileSystemBase.ListType.AllFile))
+				.Where(file => file.EndsWith(".menu", StringComparison.OrdinalIgnoreCase)).ToArray();
+			return false;
 		}
 	}
 }
