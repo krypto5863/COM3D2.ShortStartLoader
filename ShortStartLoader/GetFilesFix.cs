@@ -1,27 +1,21 @@
-﻿using HarmonyLib;
+using HarmonyLib;
+using System;
 using System.IO;
-using System.Linq;
 
 namespace ShortStartLoader
 {
 	internal static class GetFilesFix
 	{
+		// Only optimize simple extension filters on legacy Mono.
 		[HarmonyPatch(typeof(Directory), nameof(Directory.GetFiles), typeof(string), typeof(string), typeof(SearchOption))]
 		[HarmonyPrefix]
-		public static bool DirGetFilesCache(ref string __0, ref string __1, ref SearchOption searchOption, ref string[] __result)
+		private static bool Filter(string __0, string __1, SearchOption __2, ref string[] __result)
 		{
-			if (__1.Equals("*"))
-			{
-				return true;
-			}
-
-			var reg = WildcardToRegex.WildcardToRegexp("^" + __1 + "$");
-
-			__result = Directory.GetFiles(__0, "*", searchOption).Where(path => reg.IsMatch(Path.GetFileName(path))).ToArray();
-#if DEBUG
-			ShortStartLoader.PluginLogger.LogDebug($"Returning: {__result.Count()} files... Found with reg {reg} converted from wildcard {__1}.");
-#endif
-
+			if (string.IsNullOrEmpty(__1) || !__1.StartsWith("*.", StringComparison.Ordinal) || __1.Length < 3) return true;
+			for (int i = 2; i < __1.Length; i++)
+				if (!char.IsLetterOrDigit(__1[i]) && __1[i] != '_') return true;
+			string suffix = __1.Substring(1);
+			__result = Array.FindAll(Directory.GetFiles(__0, "*", __2), file => file.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
 			return false;
 		}
 	}
